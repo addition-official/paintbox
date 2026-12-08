@@ -78,6 +78,24 @@ impl Settings {
     }
 }
 
+/// One state in a floating selection's own undo history. The pixels are shared between
+/// states while they don't change (a move or a nudge only changes `rect`).
+#[derive(Clone)]
+pub struct FloatState {
+    pub pix: std::sync::Arc<Pixmap>,
+    pub rect: Rect,
+    pub outline: Option<Vec<Pos2>>,
+}
+
+/// How much a floating selection's own undo history may hold (half the document's).
+const FLOAT_HISTORY_BYTES: usize = HISTORY_BYTES / 2;
+
+/// The bytes of pixels in `states`, counting shared pixels once.
+fn float_history_bytes<'a>(states: impl IntoIterator<Item = &'a FloatState>) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    states.into_iter().filter(|s| seen.insert(std::sync::Arc::as_ptr(&s.pix))).map(|s| s.pix.data().len()).sum()
+}
+
 pub struct Floating {
     pub pix: Pixmap,
     /// Current placement in image coordinates.
@@ -89,6 +107,9 @@ pub struct Floating {
     pub tex_dirty: bool,
     /// Free-form outline in normalized (0..1) coordinates of `rect`.
     pub outline: Option<Vec<Pos2>>,
+    /// Undo/redo history for edits made to this floating selection (rotate, flip, move, resize, etc.).
+    pub undo: Vec<FloatState>,
+    pub redo: Vec<FloatState>,
 }
 
 impl Floating {
@@ -96,6 +117,50 @@ impl Floating {
     pub fn sized(&self) -> Pixmap {
         let (w, h) = (self.rect.width().round().max(1.0) as u32, self.rect.height().round().max(1.0) as u32);
         if (w, h) == (self.pix.width(), self.pix.height()) { self.pix.clone() } else { pixels::resize(&self.pix, w, h) }
+    }
+
+    /// The current state, sharing the pixels of `near` (a neighboring state) when they
+    /// are the same, so moves and nudges don't copy the whole selection.
+    fn state(&self, near: Option<&FloatState>) -> FloatState {
+        let same = |p: &Pixmap| p.width() == self.pix.width() && p.height() == self.pix.height() && p.data() == self.pix.data();
+        let pix = match near {
+            Some(n) if same(&n.pix) => n.pix.clone(),
+            _ => std::sync::Arc::new(self.pix.clone()),
+        };
+        FloatState { pix, rect: self.rect, outline: self.outline.clone() }
+    }
+
+    fn restore(&mut self, s: FloatState) {
+        self.pix = std::sync::Arc::unwrap_or_clone(s.pix);
+        self.rect = s.rect;
+        self.outline = s.outline;
+        self.tex_dirty = true;
+    }
+
+    pub fn push_undo(&mut self) {
+        let s = self.state(self.undo.last());
+        self.undo.push(s);
+        // Oldest first, keeping the last step even when one alone is bigger than the cap.
+        while self.undo.len() > 1 && (self.undo.len() > HISTORY_MAX || float_history_bytes(&self.undo) > FLOAT_HISTORY_BYTES) {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else { return false };
+        let s = self.state(Some(&prev));
+        self.redo.push(s);
+        self.restore(prev);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else { return false };
+        let s = self.state(Some(&next));
+        self.undo.push(s);
+        self.restore(next);
+        true
     }
 }
 
@@ -219,14 +284,21 @@ enum Step {
     Region { state: u64, layer: usize, rect: IRect, pix: Pixmap },
     /// Layer visibility and the Background tile, without pixels.
     Props { state: u64, visible: Vec<bool>, background: Color32, background_visible: bool },
+    /// A committed floating selection; undoing lifts it back into Overlay::Float with its history.
+    FloatCommit { state: u64, layer: usize, rect: IRect, pix: Pixmap, float: Box<Floating> },
+    /// Inverse of FloatCommit on the redo stack: re-stamps the floating selection onto the canvas.
+    FloatRecommit { state: u64, layer: usize, rect: IRect, pix: Pixmap },
 }
 
 impl Step {
     fn bytes(&self) -> usize {
         match self {
             Step::Full(s) => s.bytes(),
-            Step::Region { pix, .. } => pix.data().len(),
+            Step::Region { pix, .. } | Step::FloatRecommit { pix, .. } => pix.data().len(),
             Step::Props { visible, .. } => 64 + visible.len(),
+            Step::FloatCommit { pix, float, .. } => {
+                pix.data().len() + float.pix.data().len() + float_history_bytes(float.undo.iter().chain(&float.redo))
+            }
         }
     }
 }
@@ -491,18 +563,102 @@ impl Document {
                 self.rebuild();
                 back
             }
+            Step::FloatCommit { state, layer, rect, pix, mut float } => {
+                self.activate(layer);
+                let current = pixels::copy_rect(&self.image, rect);
+                pixels::draw_exact(&mut self.image, &pix, rect.x0, rect.y0);
+                self.refresh(rect);
+                self.layers_rev += 1;
+                let back = Step::FloatRecommit { state: self.state, layer, rect, pix: current };
+                self.state = state;
+                float.tex_dirty = true;
+                self.overlay = Overlay::Float(*float);
+                back
+            }
+            Step::FloatRecommit { state, layer, rect, pix } => {
+                self.activate(layer);
+                let current = pixels::copy_rect(&self.image, rect);
+                pixels::draw_exact(&mut self.image, &pix, rect.x0, rect.y0);
+                self.refresh(rect);
+                self.layers_rev += 1;
+                let back = Step::Region { state: self.state, layer, rect, pix: current };
+                self.state = state;
+                back
+            }
+        }
+    }
+
+    /// Snapshot the active floating selection for undo and clear document redo history.
+    pub fn push_float_undo(&mut self) {
+        if let Some(f) = self.floating_mut() {
+            f.push_undo();
+            self.redo.clear();
         }
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !self.undo.is_empty() || self.floating().is_some_and(|f| !f.undo.is_empty())
     }
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.redo.is_empty() || self.floating().is_some_and(|f| !f.redo.is_empty())
     }
 
     pub fn undo(&mut self, settings: &Settings) {
-        // Undoing while a selection is being moved reverts the move.
+        if let Overlay::Float(f) = &mut self.overlay
+            && f.undo()
+        {
+            return;
+        }
+        // A selection that redo reopened: undo puts it down again (the mirror of redo).
+        if matches!(self.overlay, Overlay::Float(_)) && matches!(self.undo.last(), Some(Step::FloatRecommit { .. })) {
+            self.clear_float_layer();
+            let Overlay::Float(mut float) = std::mem::replace(&mut self.overlay, Overlay::None) else { unreachable!() };
+            let Some(Step::FloatRecommit { state, layer, rect, pix }) = self.undo.pop() else { unreachable!() };
+            self.activate(layer);
+            let before = pixels::copy_rect(&self.image, rect);
+            pixels::draw_exact(&mut self.image, &pix, rect.x0, rect.y0);
+            self.refresh(rect);
+            self.layers_rev += 1;
+            float.tex_dirty = true;
+            let back = Step::FloatCommit { state: self.state, layer, rect, pix: before, float: Box::new(float) };
+            self.state = state;
+            self.redo.push(back);
+            self.render_key.clear();
+            return;
+        }
+        // Stepping back past the start of a selection's own history: put it down and undo
+        // what came before it, keeping the selection (with its redo history) so redo can
+        // pick it up again where it was.
+        if let Some(f) = self.floating()
+            && f.changed
+            && !f.redo.is_empty()
+            && !self.undo.is_empty()
+        {
+            let r = f.rect;
+            let dirty = IRect::from_points((r.min.x, r.min.y), (r.max.x, r.max.y), 2.0).clamp_to(self.width(), self.height());
+            if !dirty.is_empty() {
+                let p = self.effective_float(settings).expect("float");
+                self.clear_float_layer();
+                let Overlay::Float(mut float) = std::mem::replace(&mut self.overlay, Overlay::None) else { unreachable!() };
+                let before = pixels::copy_rect(&self.image, dirty);
+                pixels::draw_scaled(&mut self.image, &p, r.min.x, r.min.y, r.width(), r.height());
+                self.refresh(dirty);
+                float.tex_dirty = true;
+                let reopen = Step::FloatCommit { state: self.state, layer: self.active, rect: dirty, pix: before, float: Box::new(float) };
+                let step = self.undo.pop().expect("a step");
+                let back = self.apply_step(step);
+                self.redo.push(reopen);
+                self.redo.push(back);
+                self.render_key.clear();
+                return;
+            }
+        }
+        // Undoing while a selection is being moved reverts the move. Putting a changed
+        // selection down changes the picture without a step of its own, so steps undone
+        // earlier no longer fit it: redoing them could paint a second copy.
+        if matches!(&self.overlay, Overlay::Float(f) if f.changed) {
+            self.redo.clear();
+        }
         self.commit_overlay(settings);
         if let Some(step) = self.undo.pop() {
             let back = self.apply_step(step);
@@ -511,6 +667,29 @@ impl Document {
     }
 
     pub fn redo(&mut self, settings: &Settings) {
+        if let Overlay::Float(f) = &mut self.overlay
+            && f.redo()
+        {
+            return;
+        }
+        if matches!(self.overlay, Overlay::Float(_))
+            && matches!(self.redo.last(), Some(Step::FloatRecommit { .. }))
+        {
+            self.clear_float_layer();
+            let Overlay::Float(mut float) = std::mem::replace(&mut self.overlay, Overlay::None) else { unreachable!() };
+            let Some(Step::FloatRecommit { state, layer, rect, pix }) = self.redo.pop() else { unreachable!() };
+            self.activate(layer);
+            let before = pixels::copy_rect(&self.image, rect);
+            pixels::draw_exact(&mut self.image, &pix, rect.x0, rect.y0);
+            self.refresh(rect);
+            self.layers_rev += 1;
+            float.tex_dirty = true;
+            let back = Step::FloatCommit { state: self.state, layer, rect, pix: before, float: Box::new(float) };
+            self.state = state;
+            self.undo.push(back);
+            self.render_key.clear();
+            return;
+        }
         self.commit_overlay(settings);
         if let Some(step) = self.redo.pop() {
             let back = self.apply_step(step);
@@ -894,6 +1073,8 @@ impl Document {
             changed: false,
             tex_dirty: true,
             outline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -959,6 +1140,8 @@ impl Document {
             changed: false,
             tex_dirty: true,
             outline: Some(outline),
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -999,6 +1182,8 @@ impl Document {
             changed: false,
             tex_dirty: true,
             outline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -1028,6 +1213,8 @@ impl Document {
             changed: true,
             tex_dirty: true,
             outline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
     }
 
@@ -1089,6 +1276,10 @@ impl Document {
         let r = self.floating().unwrap().rect;
         if record {
             self.begin_region_edit(self.bounds());
+            if let Some(f) = self.floating_mut() {
+                f.undo.clear();
+                f.redo.clear();
+            }
         }
         pixels::draw_scaled(&mut self.image, &p, r.min.x, r.min.y, r.width(), r.height());
         self.refresh(IRect::from_points((r.min.x, r.min.y), (r.max.x, r.max.y), 2.0));
@@ -1132,16 +1323,31 @@ impl Document {
                     self.commit_layer();
                 }
             }
-            Overlay::Float(f) => {
+            Overlay::Float(mut f) => {
                 self.clear_float_layer();
                 if f.changed {
-                    let mut p = f.pix;
+                    let mut p = f.pix.clone();
                     if s.transparent_selection {
                         pixels::key_out(&mut p, s.color2);
                     }
                     let r = f.rect;
+                    let dirty = IRect::from_points((r.min.x, r.min.y), (r.max.x, r.max.y), 2.0).clamp_to(self.width(), self.height());
+                    if !f.undo.is_empty() && !dirty.is_empty() {
+                        let before = pixels::copy_rect(&self.image, dirty);
+                        f.redo.clear();
+                        f.tex_dirty = true;
+                        self.push_step(Step::FloatCommit {
+                            state: self.state,
+                            layer: self.active,
+                            rect: dirty,
+                            pix: before,
+                            float: Box::new(f),
+                        });
+                    }
                     pixels::draw_scaled(&mut self.image, &p, r.min.x, r.min.y, r.width(), r.height());
-                    self.refresh(IRect::from_points((r.min.x, r.min.y), (r.max.x, r.max.y), 2.0));
+                    if !dirty.is_empty() {
+                        self.refresh(dirty);
+                    }
                 }
             }
         }
@@ -1174,8 +1380,12 @@ impl Document {
         if matches!(self.overlay, Overlay::Shape(_) | Overlay::Text(_) | Overlay::Stroke) {
             self.commit_overlay(s);
         }
-        if self.floating().is_some() {
+        if let Some(fl) = self.floating() {
+            let already_cleared = fl.origin_cleared;
             self.lift(s);
+            if already_cleared {
+                self.push_float_undo();
+            }
             let fl = self.floating_mut().unwrap();
             let np = f(&fl.sized());
             let c = fl.rect.center();
@@ -1197,8 +1407,12 @@ impl Document {
         if matches!(self.overlay, Overlay::Shape(_) | Overlay::Text(_) | Overlay::Stroke) {
             self.commit_overlay(s);
         }
-        if self.floating().is_some() {
+        if let Some(fl) = self.floating() {
+            let already_cleared = fl.origin_cleared;
             self.lift(s);
+            if already_cleared {
+                self.push_float_undo();
+            }
             let fl = self.floating_mut().unwrap();
             fl.pix = fl.sized();
             f(&mut fl.pix);
@@ -1706,5 +1920,128 @@ mod tests {
             assert!((c.g() as i32 - 200).abs() < 12, "{ext}: {c:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn floating_history_stays_within_its_memory_cap() {
+        let s = Settings::default();
+        let mut d = Document::new(4000, 3000);
+        d.paste(&s, new_pixmap(4000, 3000, Color32::RED), pos2(0.0, 0.0));
+        // Moves share the pixels: 100 nudges keep one copy, and undo walks them back.
+        for _ in 0..100 {
+            d.push_float_undo();
+            let f = d.floating_mut().unwrap();
+            f.rect = f.rect.translate(vec2(1.0, 0.0));
+        }
+        let f = d.floating().unwrap();
+        assert_eq!(f.undo.len(), 100);
+        assert!(float_history_bytes(&f.undo) <= 4000 * 3000 * 4);
+        for _ in 0..100 {
+            d.undo(&s);
+        }
+        assert_eq!(d.floating().unwrap().rect.min, pos2(0.0, 0.0));
+        // Edits that change the pixels each keep a copy, up to the cap (10 x 48 MB > 384 MB).
+        for _ in 0..10 {
+            d.transform(&s, pixels::rotate_cw);
+        }
+        assert!(float_history_bytes(&d.floating().unwrap().undo) <= FLOAT_HISTORY_BYTES);
+    }
+
+    #[test]
+    fn undo_past_a_reopened_selection_then_redo_leaves_one_copy() {
+        let s = Settings::default();
+        let mut d = Document::new(40, 40);
+        d.paste(&s, new_pixmap(4, 4, Color32::RED), pos2(2.0, 2.0));
+        d.push_float_undo();
+        d.floating_mut().unwrap().rect = Rect::from_min_size(pos2(25.0, 25.0), vec2(4.0, 4.0));
+        d.commit_overlay(&s);
+        // The selection is in the picture once (or floating) at every step.
+        let copies = |d: &Document| {
+            [px(d, 3, 3), px(d, 26, 26)].iter().filter(|&&c| c == Color32::RED).count() + d.floating().is_some() as usize
+        };
+        let mut steps = 0;
+        while d.can_undo() {
+            d.undo(&s);
+            steps += 1;
+            assert!(copies(&d) <= 1, "undo {steps}: {} copies", copies(&d));
+        }
+        assert_eq!(copies(&d), 0);
+        // Back and forth in the middle, then all the way forward.
+        for op in [true, true, false, true, false, false, true, true, true, true, true, true] {
+            if op { d.redo(&s) } else { d.undo(&s) }
+            assert!(copies(&d) <= 1, "{}: {} copies", if op { "redo" } else { "undo" }, copies(&d));
+        }
+        while d.can_redo() {
+            d.redo(&s);
+            assert_eq!(copies(&d), 1);
+        }
+        // Everything redone: placed at (25, 25), as before the undos.
+        assert!(d.floating().is_none());
+        assert_eq!((px(&d, 3, 3), px(&d, 26, 26)), (Color32::TRANSPARENT, Color32::RED));
+    }
+
+    #[test]
+    fn paste_then_rotate_undoes_rotate_first() {
+        let s = Settings::default();
+        let mut d = Document::new(20, 20);
+        d.paste(&s, new_pixmap(10, 4, Color32::RED), pos2(2.0, 2.0));
+        d.transform(&s, pixels::rotate_cw);
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (4, 10));
+
+        // First undo reverts the rotation, keeping the pasted image.
+        d.undo(&s);
+        assert!(d.floating().is_some(), "pasted image stays after undoing rotate");
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (10, 4));
+
+        // Redo re-applies the rotation.
+        d.redo(&s);
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (4, 10));
+
+        // Undo twice removes the rotation and then the paste itself.
+        d.undo(&s);
+        d.undo(&s);
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 4, 4), Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn committed_float_undoes_back_to_floating_then_steps_through_edits() {
+        let s = Settings::default();
+        let mut d = Document::new(40, 40);
+        // 1. Paste at left (2, 2)
+        d.paste(&s, new_pixmap(10, 4, Color32::RED), pos2(2.0, 2.0));
+        // 2. Move to middle (15, 15)
+        d.push_float_undo();
+        d.floating_mut().unwrap().rect = Rect::from_min_size(pos2(15.0, 15.0), vec2(10.0, 4.0));
+        // 3. Rotate CW (becomes 4x10)
+        d.transform(&s, pixels::rotate_cw);
+        // 4. Commit to canvas
+        d.commit_overlay(&s);
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 19, 17), Color32::RED);
+
+        // 1st Ctrl+Z: lifts back into floating (rotated, at middle)
+        d.undo(&s);
+        assert!(d.floating().is_some());
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (4, 10));
+        assert_eq!(px(&d, 19, 17), Color32::TRANSPARENT);
+
+        // Redo right away re-commits to canvas
+        d.redo(&s);
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 19, 17), Color32::RED);
+
+        // Undo back to floating, then undo rotate, then undo move, then undo paste
+        d.undo(&s); // back to floating (rotated, middle)
+        d.undo(&s); // unrotated, middle (15, 15)
+        assert_eq!(d.floating().unwrap().rect.min, pos2(15.0, 15.0));
+        assert_eq!((d.floating().unwrap().pix.width(), d.floating().unwrap().pix.height()), (10, 4));
+
+        d.undo(&s); // back to initial paste position (2, 2)
+        assert_eq!(d.floating().unwrap().rect.min, pos2(2.0, 2.0));
+
+        d.undo(&s); // removes pasted image completely
+        assert!(d.floating().is_none());
+        assert_eq!(px(&d, 4, 4), Color32::TRANSPARENT);
     }
 }

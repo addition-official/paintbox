@@ -130,7 +130,7 @@ pub enum Drag {
     CurveBend,
     PolygonPoint,
     /// `copy`: Ctrl/Shift+drag of a selection, which leaves a copy once it moves.
-    Box { hit: Hit, start_ptr: Pos2, start_rect: Rect, start_geom: Option<crate::shapes::Geom>, copy: bool },
+    Box { hit: Hit, start_ptr: Pos2, start_rect: Rect, start_geom: Option<crate::shapes::Geom>, copy: bool, pushed: bool },
     LineEnd { which: u8 },
     Marquee { start: Pos2, cur: Pos2 },
     Lasso { pts: Vec<Pos2> },
@@ -141,7 +141,7 @@ pub enum Drag {
     Pan { last: Pos2 },
     /// Free-rotating the selection around `center`; `start` is the pointer angle at
     /// the start of the drag, `angle` the current rotation (degrees).
-    Rotate { center: Pos2, start: f32, angle: f32 },
+    Rotate { center: Pos2, start: f32, angle: f32, pushed: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1086,8 +1086,12 @@ impl PaintApp {
                         Key::ArrowUp => vec2(0.0, -1.0),
                         _ => vec2(0.0, 1.0),
                     };
-                    if self.doc.floating().is_some() {
+                    if let Some(fl) = self.doc.floating() {
+                        let already_cleared = fl.origin_cleared;
                         self.doc.lift(&self.s);
+                        if already_cleared {
+                            self.doc.push_float_undo();
+                        }
                         if let Some(f) = self.doc.floating_mut() {
                             f.rect = f.rect.translate(d);
                             f.changed = true;

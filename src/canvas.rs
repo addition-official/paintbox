@@ -541,10 +541,11 @@ impl PaintApp {
                     let base = if (w, h) == (f.pix.width(), f.pix.height()) { f.pix.clone() } else { pixels::resize(&f.pix, w, h) };
                     let center = f.rect.center();
                     let start = (p - center).angle().to_degrees();
+                    let already_cleared = f.origin_cleared;
                     self.rotate_base = Some(base);
                     let s = self.s.clone();
                     self.doc.lift(&s);
-                    self.drag = Some(Drag::Rotate { center, start, angle: 0.0 });
+                    self.drag = Some(Drag::Rotate { center, start, angle: 0.0, pushed: !already_cleared });
                     return true;
                 }
                 if let Some(hit) = hit_box(r, p_scr, true) {
@@ -552,7 +553,7 @@ impl PaintApp {
                     // Ctrl+drag leaves a copy behind; Shift+drag smears a trail of copies. The
                     // copy is made on the first movement, so a click alone changes nothing.
                     let copy = hit == Hit::Inside && (ctrl || shift);
-                    self.drag = Some(Drag::Box { hit, start_ptr: p, start_rect, start_geom: None, copy });
+                    self.drag = Some(Drag::Box { hit, start_ptr: p, start_rect, start_geom: None, copy, pushed: false });
                     return true;
                 }
             }
@@ -594,14 +595,14 @@ impl PaintApp {
                     let d = (*a + seg * t - p).length() * z;
                     if d < 6.0 + self.s.shape_size * z / 2.0 {
                         let start_rect = sh.geom.bounds();
-                        self.drag = Some(Drag::Box { hit: Hit::Inside, start_ptr: p, start_rect, start_geom: Some(sh.geom.clone()), copy: false });
+                        self.drag = Some(Drag::Box { hit: Hit::Inside, start_ptr: p, start_rect, start_geom: Some(sh.geom.clone()), copy: false, pushed: false });
                         return true;
                     }
                 }
                 Geom::Boxed(r) => {
                     let sr = Rect::from_min_max(to_scr(r.min), to_scr(r.max)).expand(frame_pad);
                     if let Some(hit) = hit_box(sr, p_scr, true) {
-                        self.drag = Some(Drag::Box { hit, start_ptr: p, start_rect: *r, start_geom: None, copy: false });
+                        self.drag = Some(Drag::Box { hit, start_ptr: p, start_rect: *r, start_geom: None, copy: false, pushed: false });
                         return true;
                     }
                 }
@@ -610,12 +611,12 @@ impl PaintApp {
             Overlay::Text(tb) => {
                 let sr = Rect::from_min_max(to_scr(tb.rect.min), to_scr(tb.rect.max)).expand(TEXT_FRAME);
                 if let Some(Hit::Handle(h)) = hit_box(sr, p_scr, true) {
-                    self.drag = Some(Drag::Box { hit: Hit::Handle(h), start_ptr: p, start_rect: tb.rect, start_geom: None, copy: false });
+                    self.drag = Some(Drag::Box { hit: Hit::Handle(h), start_ptr: p, start_rect: tb.rect, start_geom: None, copy: false, pushed: false });
                     return true;
                 }
                 // Border band moves the box.
                 if sr.expand(4.0).contains(p_scr) && !sr.shrink(4.0).contains(p_scr) {
-                    self.drag = Some(Drag::Box { hit: Hit::Inside, start_ptr: p, start_rect: tb.rect, start_geom: None, copy: false });
+                    self.drag = Some(Drag::Box { hit: Hit::Inside, start_ptr: p, start_rect: tb.rect, start_geom: None, copy: false, pushed: false });
                     return true;
                 }
                 if sr.contains(p_scr) {
@@ -708,7 +709,7 @@ impl PaintApp {
                     *pts.last_mut().unwrap() = if shift { snap45(prev, p) } else { p };
                 }
             }
-            Drag::Box { hit, start_ptr, start_rect, start_geom, copy } => {
+            Drag::Box { hit, start_ptr, start_rect, start_geom, copy, pushed } => {
                 let d = p - start_ptr;
                 let mut nr = apply_hit(start_rect, hit, d);
                 if hit == Hit::Inside {
@@ -723,12 +724,21 @@ impl PaintApp {
                     if copy {
                         let s = self.s.clone();
                         self.doc.stamp_float(&s, true);
-                        if let Some(Drag::Box { copy, .. }) = &mut self.drag {
+                        if let Some(Drag::Box { copy, pushed, .. }) = &mut self.drag {
                             *copy = false;
+                            *pushed = true;
                         }
                     } else if shift && hit == Hit::Inside {
                         let s = self.s.clone();
                         self.doc.stamp_float(&s, false);
+                    } else if !pushed {
+                        let already_cleared = self.doc.floating().is_some_and(|f| f.origin_cleared);
+                        if already_cleared {
+                            self.doc.push_float_undo();
+                        }
+                        if let Some(Drag::Box { pushed, .. }) = &mut self.drag {
+                            *pushed = true;
+                        }
                     }
                     self.doc.lift(&self.s);
                 }
@@ -763,7 +773,7 @@ impl PaintApp {
                     _ => {}
                 }
             }
-            Drag::Rotate { center, start, angle } => {
+            Drag::Rotate { center, start, angle, pushed } => {
                 let mut a = (p - center).angle().to_degrees() - start;
                 if shift {
                     a = (a / 15.0).round() * 15.0;
@@ -772,6 +782,9 @@ impl PaintApp {
                     && let Some(base) = &self.rotate_base
                 {
                     let rotated = pixels::rotate_any(base, a);
+                    if !pushed {
+                        self.doc.push_float_undo();
+                    }
                     if let Some(f) = self.doc.floating_mut() {
                         let size = vec2(rotated.width() as f32, rotated.height() as f32);
                         f.rect = Rect::from_min_size((center - size / 2.0).round(), size);
@@ -780,7 +793,7 @@ impl PaintApp {
                         f.changed = true;
                         f.outline = None;
                     }
-                    self.drag = Some(Drag::Rotate { center, start, angle: a });
+                    self.drag = Some(Drag::Rotate { center, start, angle: a, pushed: true });
                 }
             }
             Drag::LineEnd { which } => {
