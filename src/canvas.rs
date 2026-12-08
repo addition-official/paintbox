@@ -1020,6 +1020,7 @@ impl PaintApp {
         if let Some(f) = self.doc.floating() {
             let r = Rect::from_min_max(to_scr(f.rect.min), to_scr(f.rect.max));
             if let Some(t) = &self.float_tex
+                && self.doc.float_shown()
                 && !self.doc.float_in_layer()
             {
                 t.paint(p, r);
